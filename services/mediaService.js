@@ -6,15 +6,17 @@
 const crypto = require('crypto');
 const sharp = require('sharp');
 const { supabaseAdmin } = require('../config/supabase');
-const { BUCKET, ensureBucket, optimizeImage, THUMB_WIDTH } = require('./imageStorage');
+const { BUCKET, ensureBucket, optimizeImage, detectImageType, uploadObjects, MAX_PIXELS, THUMB_WIDTH } = require('./imageStorage');
 const { cleanSvg } = require('./richText');
 
 const MB = 1024 * 1024;
+// Keep these limits in step with MAX_SIZES in admin/js/media.js
 const TYPES = {
-  'image/jpeg': { kind: 'image', max: 10 * MB, test: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
-  'image/png': { kind: 'image', max: 10 * MB, test: (b) => b.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
-  'image/webp': { kind: 'image', max: 10 * MB, test: (b) => b.slice(0, 4).toString('latin1') === 'RIFF' && b.slice(8, 12).toString('latin1') === 'WEBP' },
-  'image/gif': { kind: 'image', max: 10 * MB, test: (b) => /^GIF8[79]a$/.test(b.slice(0, 6).toString('latin1')) },
+  // Recognised by detectImageType, whatever the file is called
+  'image/jpeg': { kind: 'image', max: 20 * MB, test: () => false },
+  'image/png': { kind: 'image', max: 20 * MB, test: () => false },
+  'image/webp': { kind: 'image', max: 20 * MB, test: () => false },
+  'image/gif': { kind: 'image', max: 20 * MB, test: () => false },
   'image/svg+xml': { kind: 'image', max: 2 * MB, test: (b) => /<svg[\s>]/i.test(b.slice(0, 4096).toString('utf8')) },
   'video/mp4': { kind: 'video', ext: 'mp4', max: 50 * MB, test: (b) => b.slice(4, 8).toString('latin1') === 'ftyp' },
   'video/webm': { kind: 'video', ext: 'webm', max: 50 * MB, test: (b) => b.slice(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])) },
@@ -29,10 +31,7 @@ function clientError(message, status = 400) {
   return err;
 }
 
-async function put(objectPath, buffer, contentType) {
-  const { error } = await supabaseAdmin.storage.from(BUCKET).upload(objectPath, buffer, { contentType, cacheControl: '31536000', upsert: false });
-  if (error) throw new Error(`Upload failed: ${error.message}`);
-}
+const put = (objectPath, buffer, contentType) => uploadObjects([[objectPath, buffer, contentType]]);
 const publicUrl = (objectPath) => supabaseAdmin.storage.from(BUCKET).getPublicUrl(objectPath).data.publicUrl;
 
 /** Names are only for display and search: the stored object has a random name. */
@@ -41,10 +40,22 @@ function cleanFilename(name) {
   return clean || 'file';
 }
 
+// Photo formats that phones and shops use but browsers can't all display
+function unsupportedPhoto(buffer) {
+  if (buffer.slice(4, 8).toString('latin1') !== 'ftyp') return null;
+  const brand = buffer.slice(8, 12).toString('latin1');
+  if (/^(heic|heix|hevc|mif1|msf1)$/.test(brand)) return 'HEIC';
+  return /^avi[fs]$/.test(brand) ? 'AVIF' : null;
+}
+
 /** Validates and stores one upload. Returns the columns for the media row. */
 async function storeFile(file) {
-  const type = TYPES[file.mimetype];
-  if (!type || !type.test(file.buffer)) {
+  // Pictures are recognised by content alone. Everything else must also match its stated type.
+  const mime = detectImageType(file.buffer) || file.mimetype;
+  const type = TYPES[mime];
+  if (!detectImageType(file.buffer) && !(type && type.test(file.buffer))) {
+    const photo = unsupportedPhoto(file.buffer);
+    if (photo) throw clientError(`"${cleanFilename(file.originalname)}" is a ${photo} picture, which isn't supported. Save it as JPG or PNG and upload that.`);
     throw clientError(`"${cleanFilename(file.originalname)}" isn't an allowed file. Use JPG, PNG, WEBP, GIF, SVG, MP4, WEBM or PDF.`);
   }
   if (file.buffer.length > type.max) {
@@ -54,7 +65,7 @@ async function storeFile(file) {
   await ensureBucket();
   const base = `library/${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
 
-  if (file.mimetype === 'image/svg+xml') {
+  if (mime === 'image/svg+xml') {
     const clean = cleanSvg(file.buffer.toString('utf8'));
     if (!clean) throw clientError('That SVG file could not be made safe, so it was refused.');
     const buffer = Buffer.from(clean);
@@ -64,18 +75,17 @@ async function storeFile(file) {
     return { kind: 'image', mime_type: 'image/svg+xml', url: publicUrl(path), thumb_url: publicUrl(path), storage_paths: [path], size_bytes: buffer.length, width: meta.width || null, height: meta.height || null };
   }
 
-  if (file.mimetype === 'image/gif') {
+  if (mime === 'image/gif') {
     // Kept as-is so animation survives; the thumbnail is the first frame
     let meta, thumb;
     try {
-      meta = await sharp(file.buffer).metadata();
-      thumb = await sharp(file.buffer).resize({ width: THUMB_WIDTH, height: THUMB_WIDTH, fit: 'inside', withoutEnlargement: true }).webp({ quality: 78 }).toBuffer();
+      meta = await sharp(file.buffer, { limitInputPixels: MAX_PIXELS }).metadata();
+      thumb = await sharp(file.buffer, { limitInputPixels: MAX_PIXELS }).resize({ width: THUMB_WIDTH, height: THUMB_WIDTH, fit: 'inside', withoutEnlargement: true }).webp({ quality: 78 }).toBuffer();
     } catch {
       throw clientError(`"${cleanFilename(file.originalname)}" isn't a readable image.`);
     }
     const paths = [`${base}.gif`, `${base}-thumb.webp`];
-    await put(paths[0], file.buffer, 'image/gif');
-    await put(paths[1], thumb, 'image/webp');
+    await uploadObjects([[paths[0], file.buffer, 'image/gif'], [paths[1], thumb, 'image/webp']]);
     return { kind: 'image', mime_type: 'image/gif', url: publicUrl(paths[0]), thumb_url: publicUrl(paths[1]), storage_paths: paths, size_bytes: file.buffer.length, width: meta.width, height: meta.height };
   }
 
@@ -85,8 +95,8 @@ async function storeFile(file) {
   }
 
   const path = `${base}.${type.ext}`;
-  await put(path, file.buffer, file.mimetype);
-  return { kind: type.kind, mime_type: file.mimetype, url: publicUrl(path), thumb_url: null, storage_paths: [path], size_bytes: file.buffer.length, width: null, height: null };
+  await put(path, file.buffer, mime);
+  return { kind: type.kind, mime_type: mime, url: publicUrl(path), thumb_url: null, storage_paths: [path], size_bytes: file.buffer.length, width: null, height: null };
 }
 
 async function removeFiles(paths) {

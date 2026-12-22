@@ -122,8 +122,10 @@ test('videos and PDFs are stored; oversized files are refused', async () => {
   assert.equal(video.json.item.kind, 'video');
   const pdf = await uploadFile(Buffer.from('%PDF-1.4 test'), 'application/pdf', 'guide.pdf');
   assert.equal(pdf.json.item.kind, 'document');
-  const big = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(11 * 1024 * 1024)]);
-  assert.equal((await uploadFile(big, 'image/png', 'big.png')).status, 400);
+  const big = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(21 * 1024 * 1024)]);
+  const tooBig = await uploadFile(big, 'image/png', 'big.png');
+  assert.equal(tooBig.status, 400);
+  assert.match(tooBig.json.message, /too large/);
 });
 
 test('search, filter, folders, rename and metadata all work', async () => {

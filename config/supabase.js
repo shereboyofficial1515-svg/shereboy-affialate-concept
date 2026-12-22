@@ -25,9 +25,12 @@ if (!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY || !process.env.
   );
 }
 
+// Sessions belong to each administrator's browser. If this shared client kept and
+// refreshed them itself, it would use up the refresh tokens stored in their cookies.
 const supabase = createClient(
   process.env.SUPABASE_URL,
-  process.env.SUPABASE_ANON_KEY
+  process.env.SUPABASE_ANON_KEY,
+  { auth: { autoRefreshToken: false, persistSession: false } }
 );
 
 const supabaseAdmin = createClient(

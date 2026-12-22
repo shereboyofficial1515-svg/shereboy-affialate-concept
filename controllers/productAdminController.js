@@ -93,11 +93,12 @@ async function readFields(input, existing) {
     if (!Array.isArray(images) || images.length > 20 || !images.every((u) => typeof u === 'string')) {
       errors.images = 'Images are not valid.';
     } else {
-      // Only files in the media library, or ones this product already had
-      const { data, error } = await supabaseAdmin.from('media').select('url').in('url', images.length ? images : ['']);
+      // Only pictures in the media library, or ones this product or its draft already had. The
+      // draft counts too: otherwise deleting a library file would stop the whole draft from saving.
+      const { data, error } = await supabaseAdmin.from('media').select('url').eq('kind', 'image').in('url', images.length ? images : ['']);
       if (error) throw new Error(`Failed to check images: ${error.message}`);
-      const known = new Set([...(data || []).map((m) => m.url), ...((existing && existing.images) || [])]);
-      if (!images.every((u) => known.has(u))) errors.images = 'Choose images from the media library.';
+      const known = new Set([...(data || []).map((m) => m.url), ...((existing && existing.images) || []), ...((existing && existing.draft && existing.draft.images) || [])]);
+      if (!images.every((u) => known.has(u))) errors.images = 'Choose pictures from the media library.';
       else out.images = images;
     }
   }

@@ -39,6 +39,8 @@ function createFakeSupabase(seed = {}) {
   const buckets = new Set();
   const objects = new Map();
   const users = {};
+  const refreshTokens = new Map(); // refresh token -> session; each works once, as in Supabase
+  const failures = { upload: null }; // set to (path) => message to make storage refuse a file
 
   const table = (name) => (tables[name] = tables[name] || []);
   const insertRow = (name, row) => {
@@ -159,7 +161,7 @@ function createFakeSupabase(seed = {}) {
       getBucket: async (name) => ({ data: buckets.has(name) ? { name } : null, error: null }),
       createBucket: async (name) => { buckets.add(name); return { data: { name }, error: null }; },
       from: (bucket) => ({
-        upload: async (path, body, options) => { objects.set(`${bucket}/${path}`, { body, options }); return { data: { path }, error: null }; },
+        upload: async (path, body, options) => { const refused = failures.upload && failures.upload(path); if (refused) return { data: null, error: { message: refused } }; objects.set(`${bucket}/${path}`, { body, options }); return { data: { path }, error: null }; },
         getPublicUrl: (path) => ({ data: { publicUrl: `${createFakeSupabase.storageBase || 'https://storage.test/storage/v1/object/public/'}${bucket}/${path}` } }),
         remove: async (paths) => { paths.forEach((p) => objects.delete(`${bucket}/${p}`)); return { data: paths, error: null }; }
       })
@@ -167,11 +169,16 @@ function createFakeSupabase(seed = {}) {
     auth: {
       getUser: async (token) => (users[token] ? { data: { user: users[token] }, error: null } : { data: null, error: { message: 'invalid token' } }),
       signInWithPassword: async () => ({ data: null, error: { message: 'not supported' } }),
+      refreshSession: async ({ refresh_token: token }) => {
+        const session = refreshTokens.get(token);
+        refreshTokens.delete(token);
+        return session ? { data: { session }, error: null } : { data: { session: null }, error: { message: 'Invalid Refresh Token' } };
+      },
       admin: { signOut: async () => ({}) }
     }
   };
 
-  return { supabase: client, supabaseAdmin: client, tables, table, objects, users };
+  return { supabase: client, supabaseAdmin: client, tables, table, objects, users, refreshTokens, failures };
 }
 
 module.exports = { createFakeSupabase };

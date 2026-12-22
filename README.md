@@ -135,6 +135,9 @@ each one from its own affiliate listing (nothing changes until you add `-- --app
 writes a backup to `backups/`). A product whose listing can't be read or whose title doesn't match
 is left alone and reported, so it can be uploaded by hand.
 
+JPG, PNG, WEBP and GIF pictures up to 20 MB are accepted, recognised by their contents rather than their
+name. In the product editor they can be added, replaced, reordered and removed in the Images panel.
+
 New uploads are converted on the server to WebP (1200px, plus a 480px copy for phones) and a 480px
 JPEG for email clients.
 
@@ -233,10 +236,11 @@ have been sent. Neither exists in production.
   (never exposed to the browser) can read/write; the `anon` key has zero
   table access by default
 - Helmet for secure HTTP headers
-- Rate limiting: global limiter + stricter limiters on `/api/auth/login`
+- Dashboard sessions renew while in use and end after 12 hours without activity
+- Rate limiting: global limiter, a separate allowance for the dashboard, + stricter limiters on `/api/auth/login`
   and `/api/ai/chat`
 - `xss-clean` sanitizes request input
-- Multer restricts uploads to image MIME types, random filenames, 5MB/file cap
+- Uploads are recognised by their real contents, re-encoded, size-capped and stored under random names
 - Input validation on products, contact form, newsletter, and login
 - `SameSite=strict` cookies mitigate CSRF for the admin session
 

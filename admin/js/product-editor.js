@@ -10,6 +10,7 @@ const AI_TOOLS = [
   ['expand', 'Expand'], ['seo', 'SEO Optimize'], ['benefits', 'Generate Benefits'], ['bullets', 'Generate Bullet Points'], ['custom', 'Custom Instruction']
 ];
 const AUTOSAVE_MS = 2000;
+const MAX_IMAGES = 20; // the server accepts no more than this
 
 let editor = null; // the product currently open
 
@@ -78,7 +79,8 @@ function editorMarkup(p) {
       <div class="panel" data-field="images">
         <div class="panel-head"><h3>Images</h3><button type="button" class="btn btn-ghost btn-sm" id="pChooseImages">Choose from Media Library</button></div>
         <div class="gallery" id="pGallery"></div>
-        <p class="muted-cell">The first image is the main picture. The others form the gallery.</p>
+        <div id="pUploader"></div>
+        <p class="muted-cell" style="margin-top:10px;">The first picture is the main one. The others form the gallery. Removing a picture here keeps it in the Media Library.</p>
       </div>
       <div class="panel" data-field="specifications">
         <div class="panel-head"><h3>Product attributes</h3><button type="button" class="btn btn-ghost btn-sm" id="pAddSpec">${icon('plus')} Add attribute</button></div>
@@ -173,7 +175,42 @@ function drawGallery() {
         <button type="button" data-remove-image="${i}" aria-label="Remove image">${icon('close')}</button>
         <button type="button" data-move="${i}" data-dir="1" ${i === editor.images.length - 1 ? 'disabled' : ''} aria-label="Move later">›</button>
       </div>
+      <button type="button" class="gallery-replace" data-replace-image="${i}">Replace</button>
     </div>`).join('') : '<p class="muted-cell">No images yet.</p>';
+}
+
+/** The upload area inside the Images panel. Each stored picture joins the product straight away. */
+function setUpImageUploader() {
+  const current = editor;
+  current.uploader = createUploader(document.getElementById('pUploader'), {
+    accept: 'image/jpeg,image/png,image/webp',
+    title: 'Drop pictures here, or tap to choose',
+    hint: 'JPG, PNG or WEBP, up to 20 MB each',
+    room: () => MAX_IMAGES - current.images.length,
+    onItem: (item, replaces) => {
+      const i = replaces ? current.images.indexOf(replaces) : -1;
+      if (i >= 0) current.images[i] = item.url;
+      else current.images.push(item.url);
+      if (editor !== current) return;
+      drawGallery();
+      queueAutosave();
+    },
+    onUploaded: async (items) => {
+      if (editor !== current) return;
+      const count = items.length === 1 ? 'Picture' : `${items.length} pictures`;
+      // Saved at once, so a refresh straight after uploading doesn't lose them
+      if (await saveDraftNow()) toast(`${count} uploaded and saved.${current.status === 'published' ? ' Press "Publish changes" to show it on the website.' : ''}`);
+      else toast(`${count} uploaded, but the product couldn’t be saved. See the message at the top.`, 'error');
+    }
+  });
+}
+
+/** Uploads pictures that were chosen but not sent yet. False if any of them failed. */
+async function uploadWaitingImages() {
+  if (!editor || !editor.uploader || !editor.uploader.pending()) return true;
+  const { failed } = await editor.uploader.start();
+  if (failed) document.getElementById('pUploader').scrollIntoView({ block: 'center' });
+  return !failed;
 }
 
 function addSpecRow(key = '', value = '') {
@@ -300,13 +337,14 @@ async function openProductEditor(id) {
   Object.entries(product.specifications || {}).forEach(([k, v]) => addSpecRow(k, v));
   if (!Object.keys(product.specifications || {}).length) addSpecRow();
   drawGallery();
+  setUpImageUploader();
   updateFinalPrice();
   drawActions();
   setAutosave(product.draft_saved_at ? `Draft saved ${formatDateTime(product.draft_saved_at)}` : '');
   drawAiToolbar();
 
   section.oninput = (e) => {
-    if (e.target.closest('.re')) return;
+    if (e.target.closest('.re') || e.target.type === 'file') return;
     if (['price', 'discount_percent'].includes(e.target.name)) updateFinalPrice();
     if (e.target.id !== 'pPublishAt') queueAutosave();
   };
@@ -316,11 +354,16 @@ async function openProductEditor(id) {
 
 /** Saves anything pending before the editor's contents are replaced or left. */
 async function flushEditor() {
+  await uploadWaitingImages();
   if (editor && (editor.dirty || editor.saving)) await saveDraftNow();
 }
 
 async function onEditorClick(e) {
   if (e.target.closest('[data-back]')) {
+    if (!(await uploadWaitingImages())) {
+      if (!confirm('Some pictures weren’t uploaded. Leave without them?')) return;
+      editor.uploader = null;
+    }
     await flushEditor();
     editor = null;
     location.hash = '#products';
@@ -342,9 +385,17 @@ async function onEditorClick(e) {
     queueAutosave();
     return;
   }
+  const replaceImage = e.target.closest('[data-replace-image]');
+  if (replaceImage) {
+    editor.uploader.replace(editor.images[Number(replaceImage.dataset.replaceImage)]);
+    return;
+  }
   if (e.target.closest('#pChooseImages')) {
     const items = await MediaPicker.open({ kind: 'image', multiple: true });
-    items.forEach((item) => { if (!editor.images.includes(item.url)) editor.images.push(item.url); });
+    const added = items.filter((item) => !editor.images.includes(item.url));
+    const room = Math.max(0, MAX_IMAGES - editor.images.length);
+    added.slice(0, room).forEach((item) => editor.images.push(item.url));
+    if (added.length > room) toast(`A product can have up to ${MAX_IMAGES} pictures, so some weren’t added.`, 'error');
     if (items.length) {
       drawGallery();
       queueAutosave();
@@ -373,9 +424,11 @@ async function editorAction(action, button) {
   try {
     if (action === 'preview') {
       editor.dirty = editor.dirty || !editor.id;
-      await openAfterSaving(async () => ((await saveDraftNow()) ? `/product-details.html?preview=${editor.id}` : null));
+      await openAfterSaving(async () => ((await uploadWaitingImages()) && (await saveDraftNow()) ? `/product-details.html?preview=${editor.id}` : null));
       return;
     }
+    // Pictures still waiting belong to what is being published, scheduled or reviewed
+    if (['publish', 'schedule', 'review'].includes(action) && !(await uploadWaitingImages())) return;
     if (editor.dirty || editor.saving || !editor.id) {
       editor.dirty = editor.dirty || !editor.id;
       if (!(await saveDraftNow())) return;
@@ -613,8 +666,6 @@ async function runFieldTool(action, button) {
 
 // Don't lose work on leaving the page
 window.addEventListener('beforeunload', (e) => {
-  if (editor && editor.dirty) {
-    saveDraftNow();
-    e.preventDefault();
-  }
+  if (editor && editor.dirty) saveDraftNow();
+  if (editor && (editor.dirty || editor.saving || (editor.uploader && editor.uploader.pending()))) e.preventDefault();
 });

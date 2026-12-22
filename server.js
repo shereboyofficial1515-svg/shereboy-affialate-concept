@@ -68,14 +68,20 @@ app.use(cookieParser(process.env.COOKIE_SECRET));
 const xssClean = xss();
 app.use((req, res, next) => (req.path.startsWith('/api/admin/') ? next() : xssClean(req, res, next)));
 
-// Global rate limiter — protects every route from abuse.
-const globalLimiter = rateLimit({
+// Global rate limiter — protects every route from abuse. The dashboard has its own, larger
+// allowance: it autosaves while someone types, and with the public one a few minutes of
+// editing was enough to block every save and picture upload. Files such as scripts,
+// styles and pictures cost nothing to serve, so they don't count at all.
+const isStaticFile = (req) => ['GET', 'HEAD'].includes(req.method) && /^\/(css|js|images|fonts|uploads|admin\/css|admin\/js)\//.test(req.path);
+const isDashboardApi = (req) => req.path.startsWith('/api/admin/') || req.path === '/api/auth/me';
+const limiterOptions = {
   windowMs: (Number(process.env.RATE_LIMIT_WINDOW_MINUTES) || 15) * 60 * 1000,
-  max: Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 200,
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: 'Too many requests. Please slow down and try again shortly.' }
-});
+};
+const globalLimiter = rateLimit({ ...limiterOptions, max: Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 200, skip: (req) => isStaticFile(req) || isDashboardApi(req) });
+const dashboardLimiter = rateLimit({ ...limiterOptions, max: Number(process.env.ADMIN_RATE_LIMIT_MAX_REQUESTS) || 2000, skip: (req) => !isDashboardApi(req) });
 // Readiness for the SHEREBOY TECH LTD service monitor: answers only once the app can
 // reach its database. Before the rate limiter so that monitoring can't exhaust it.
 app.get('/api/health', async (req, res) => {
@@ -94,6 +100,7 @@ app.get('/api/health', async (req, res) => {
 });
 
 app.use(globalLimiter);
+app.use(dashboardLimiter);
 
 // ---------- API routes ----------
 app.use('/api/auth', require('./routes/authRoutes'));

@@ -11,7 +11,7 @@
 //   admin / editor   assigned by an owner in Admin Users (admin_roles table)
 // With nothing configured, nobody has a role.
 
-const { supabaseAdmin } = require('../config/supabase');
+const { supabase, supabaseAdmin } = require('../config/supabase');
 const asyncHandler = require('../utils/asyncHandler');
 
 const EDITOR = ['products.edit', 'media.manage', 'ai.use', 'content.edit'];
@@ -44,22 +44,65 @@ function extractToken(req) {
   return req.cookies?.sb_token || bearer;
 }
 
-const requireAuth = asyncHandler(async (req, res, next) => {
-  const token = extractToken(req);
-  if (!token) {
-    return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
-  }
+// Access tokens last an hour. Without renewing them, anyone working on a product for
+// longer than that was signed out mid-edit and every upload and save failed.
+const IDLE_LIMIT_MS = 12 * 60 * 60 * 1000; // signed out after this long without using the dashboard
+const cookieOptions = () => ({ httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'strict' });
 
-  const { data, error } = await supabaseAdmin.auth.getUser(token);
-  if (error || !data?.user) {
-    return res.status(401).json({ success: false, message: 'Session expired or invalid. Please log in again.' });
+function setSessionCookies(res, session) {
+  res.cookie('sb_token', session.access_token, { ...cookieOptions(), maxAge: (session.expires_in || 3600) * 1000 });
+  if (session.refresh_token) res.cookie('sb_refresh', session.refresh_token, { ...cookieOptions(), maxAge: IDLE_LIMIT_MS });
+}
+
+function clearSessionCookies(res) {
+  res.clearCookie('sb_token', cookieOptions());
+  res.clearCookie('sb_refresh', cookieOptions());
+}
+
+// The dashboard sends several requests at once, but a refresh token works only once:
+// requests carrying the same one share a single renewal.
+const renewals = new Map();
+function renewSession(refreshToken) {
+  if (!renewals.has(refreshToken)) {
+    const renewal = supabase.auth.refreshSession({ refresh_token: refreshToken })
+      .then(({ data, error }) => (error || !data?.session ? null : data.session))
+      .catch(() => null);
+    renewals.set(refreshToken, renewal);
+    setTimeout(() => renewals.delete(refreshToken), 30 * 1000).unref();
   }
-  const role = await roleFor(data.user);
+  return renewals.get(refreshToken);
+}
+
+/** Who is making this request, renewing an expired session when possible. Null if nobody is signed in. */
+async function currentUser(req, res) {
+  const token = extractToken(req);
+  if (token) {
+    const { data, error } = await supabaseAdmin.auth.getUser(token);
+    if (!error && data?.user) return { user: data.user, token };
+  }
+  const refreshToken = req.cookies?.sb_refresh;
+  if (typeof refreshToken !== 'string' || !refreshToken) return null;
+  const session = await renewSession(refreshToken);
+  if (!session) return null;
+  const { data, error } = await supabaseAdmin.auth.getUser(session.access_token);
+  if (error || !data?.user) return null;
+  setSessionCookies(res, session);
+  return { user: data.user, token: session.access_token };
+}
+
+const requireAuth = asyncHandler(async (req, res, next) => {
+  const session = await currentUser(req, res);
+  if (!session) {
+    const signedInBefore = extractToken(req) || req.cookies?.sb_refresh;
+    return res.status(401).json({ success: false, message: signedInBefore ? 'Session expired or invalid. Please log in again.' : 'Authentication required. Please log in.' });
+  }
+  const { user, token } = session;
+  const role = await roleFor(user);
   if (!role) {
     return res.status(403).json({ success: false, message: 'This account is not an administrator.' });
   }
 
-  req.user = data.user;
+  req.user = user;
   req.token = token;
   req.role = role;
   req.permissions = ROLE_PERMISSIONS[role];
@@ -77,18 +120,15 @@ function requirePermission(permission) {
 // For pages (not JSON APIs): redirect to the login page instead of
 // returning a JSON 401, since a browser is navigating directly.
 const requireAuthPage = asyncHandler(async (req, res, next) => {
-  const token = extractToken(req);
-  if (!token) return res.redirect('/admin/login.html');
-
-  const { data, error } = await supabaseAdmin.auth.getUser(token);
-  const role = !error && data?.user ? await roleFor(data.user) : null;
+  const session = await currentUser(req, res);
+  const role = session ? await roleFor(session.user) : null;
   if (!role) return res.redirect('/admin/login.html');
 
-  req.user = data.user;
-  req.token = token;
+  req.user = session.user;
+  req.token = session.token;
   req.role = role;
   req.permissions = ROLE_PERMISSIONS[role];
   next();
 });
 
-module.exports = { requireAuth, requireAuthPage, requirePermission, roleFor, ROLE_PERMISSIONS };
+module.exports = { setSessionCookies, clearSessionCookies, renewSession, requireAuth, requireAuthPage, requirePermission, roleFor, ROLE_PERMISSIONS };

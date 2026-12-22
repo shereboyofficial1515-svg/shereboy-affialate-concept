@@ -23,7 +23,11 @@ const UPLOAD_DIR = path.join(__dirname, '..', 'public', 'uploads');
 const MAIN_WIDTH = 1200;
 const THUMB_WIDTH = 480;
 
-// Declared MIME type must match the file's real signature (blocks renamed files)
+// More pixels than any phone camera takes. Stops a small file that unpacks to an enormous picture.
+const MAX_PIXELS = 220e6;
+
+// What a file is comes from its contents. The name and stated type are only hints: a
+// PNG saved as "photo.jpg" is a good picture, and a script saved as "photo.jpg" isn't one.
 const SIGNATURES = {
   'image/jpeg': (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
   'image/png': (b) => b.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
@@ -31,9 +35,24 @@ const SIGNATURES = {
   'image/gif': (b) => /^GIF8[79]a$/.test(b.slice(0, 6).toString('latin1'))
 };
 
-function rejected() {
-  const err = new Error('Only JPG, PNG, WEBP, and GIF images are allowed.');
+/** The picture's real type, or null when it isn't one we accept. */
+function detectImageType(buffer) {
+  return Object.keys(SIGNATURES).find((type) => SIGNATURES[type](buffer)) || null;
+}
+
+function rejected(message = 'Only JPG, PNG, WEBP, and GIF images are allowed.') {
+  const err = new Error(message);
   err.status = 400;
+  err.expose = true;
+  return err;
+}
+
+/** Storage being unreachable is worth retrying, so people are told that rather than "something went wrong". */
+function storageFailed(what, error) {
+  console.error(`[storage] ${what}: ${error.message}`);
+  const err = new Error('The picture storage service didn’t accept the file. Please try again in a moment.');
+  err.status = 502;
+  err.expose = true;
   return err;
 }
 
@@ -43,9 +62,7 @@ async function ensureBucket() {
   const { data } = await supabaseAdmin.storage.getBucket(BUCKET);
   if (!data) {
     const { error } = await supabaseAdmin.storage.createBucket(BUCKET, { public: true });
-    if (error && !/already exists/i.test(error.message)) {
-      throw new Error(`Could not create the "${BUCKET}" storage bucket: ${error.message}`);
-    }
+    if (error && !/already exists/i.test(error.message)) throw storageFailed(`could not open the "${BUCKET}" bucket`, error);
   }
   bucketReady = true;
 }
@@ -56,27 +73,40 @@ async function uploadObject(objectPath, buffer, contentType) {
     cacheControl: '31536000', // names are random, so a file's content never changes
     upsert: false
   });
-  if (error) throw new Error(`Image upload failed: ${error.message}`);
+  if (error) throw storageFailed(`could not save ${objectPath}`, error);
+}
+
+/** Saves several files together: if one fails, the ones already saved are removed again. */
+async function uploadObjects(files) {
+  const saved = [];
+  try {
+    for (const [objectPath, buffer, contentType] of files) {
+      await uploadObject(objectPath, buffer, contentType);
+      saved.push(objectPath);
+    }
+  } catch (err) {
+    if (saved.length) await supabaseAdmin.storage.from(BUCKET).remove(saved).catch(() => {});
+    throw err;
+  }
 }
 
 /** Stores all three copies of an image and describes what was saved. */
 async function optimizeImage(buffer) {
   let main, thumb, emailCopy, meta;
   try {
-    const source = sharp(buffer, { failOn: 'error' }).rotate();
+    const source = sharp(buffer, { failOn: 'error', limitInputPixels: MAX_PIXELS }).rotate();
     main = await source.clone().resize({ width: MAIN_WIDTH, height: MAIN_WIDTH, fit: 'inside', withoutEnlargement: true }).webp({ quality: 82 }).toBuffer();
     thumb = await source.clone().resize({ width: THUMB_WIDTH, height: THUMB_WIDTH, fit: 'inside', withoutEnlargement: true }).webp({ quality: 78 }).toBuffer();
     emailCopy = await source.clone().resize({ width: THUMB_WIDTH, height: THUMB_WIDTH, fit: 'inside', withoutEnlargement: true }).flatten({ background: '#ffffff' }).jpeg({ quality: 80 }).toBuffer();
     meta = await sharp(main).metadata();
-  } catch {
-    throw rejected(); // right signature, but not a readable image
+  } catch (err) {
+    if (/pixel limit/i.test(err.message)) throw rejected('That picture has too many pixels. Please make it smaller and try again.');
+    throw rejected('That picture is damaged or incomplete. Try saving or downloading it again.'); // right signature, but unreadable
   }
   await ensureBucket();
   const name = `products/opt-${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
   const paths = [`${name}.webp`, `${name}-w${THUMB_WIDTH}.webp`, `${name}-w${THUMB_WIDTH}.jpg`];
-  await uploadObject(paths[0], main, 'image/webp');
-  await uploadObject(paths[1], thumb, 'image/webp');
-  await uploadObject(paths[2], emailCopy, 'image/jpeg');
+  await uploadObjects([[paths[0], main, 'image/webp'], [paths[1], thumb, 'image/webp'], [paths[2], emailCopy, 'image/jpeg']]);
   const urlOf = (p) => supabaseAdmin.storage.from(BUCKET).getPublicUrl(p).data.publicUrl;
   return { url: urlOf(paths[0]), thumbUrl: urlOf(paths[1]), paths, size: main.length, width: meta.width, height: meta.height };
 }
@@ -95,8 +125,7 @@ async function storeImageBuffer(buffer) {
 async function storeImages(files = []) {
   if (!files.length) return [];
   for (const f of files) {
-    const matches = SIGNATURES[f.mimetype];
-    if (!matches || !matches(f.buffer)) throw rejected();
+    if (!detectImageType(f.buffer)) throw rejected();
   }
   const urls = [];
   for (const f of files) urls.push(await storeImageBuffer(f.buffer));
@@ -161,4 +190,4 @@ function usableImages(images) {
   });
 }
 
-module.exports = { storeImages, storeImageBuffer, optimizeImage, ensureBucket, deleteImages, localUploadExists, usableImages, BUCKET, THUMB_WIDTH };
+module.exports = { detectImageType, uploadObjects, MAX_PIXELS, storeImages, storeImageBuffer, optimizeImage, ensureBucket, deleteImages, localUploadExists, usableImages, BUCKET, THUMB_WIDTH };

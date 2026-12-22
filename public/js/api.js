@@ -4,6 +4,7 @@
 
 const NETWORK_ERROR_MESSAGE = "Couldn't reach the server. Please check your connection and try again.";
 const REQUEST_TIMEOUT_MS = 45000;
+const UPLOAD_TIMEOUT_MS = 5 * 60 * 1000; // a large photo on a slow phone connection
 
 const API = {
   async request(url, options = {}) {
@@ -42,16 +43,27 @@ const API = {
   del(url) { return this.request(url, { method: 'DELETE' }); },
 
   // For multipart form data (product image uploads) — no JSON content-type.
-  async upload(url, formData, method = 'POST') {
-    let res;
-    try {
-      res = await fetch(url, { method, credentials: 'include', body: formData });
-    } catch (err) {
-      throw new Error(NETWORK_ERROR_MESSAGE);
-    }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.message || (data.errors && data.errors.join(' ')) || 'Upload failed. Please try again.');
-    return data;
+  // onProgress receives 0 to 1. fetch can't report upload progress, so this uses XMLHttpRequest.
+  upload(url, formData, method = 'POST', onProgress = () => {}) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open(method, url);
+      xhr.withCredentials = true;
+      xhr.timeout = UPLOAD_TIMEOUT_MS;
+      xhr.upload.addEventListener('progress', (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); });
+      xhr.addEventListener('load', () => {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText); } catch (e) { /* an error page from the host, not from this app */ }
+        if (xhr.status >= 200 && xhr.status < 300) return resolve(data);
+        const error = new Error(data.message || (data.errors && data.errors.join(' ')) || (xhr.status === 413 ? 'That file is too large.' : 'Upload failed. Please try again.'));
+        error.status = xhr.status;
+        error.data = data;
+        return reject(error);
+      });
+      xhr.addEventListener('error', () => reject(new Error(NETWORK_ERROR_MESSAGE)));
+      xhr.addEventListener('timeout', () => reject(new Error('The upload took too long. Please check your connection and try again.')));
+      xhr.send(formData);
+    });
   }
 };
 

@@ -1,7 +1,7 @@
 // middleware/upload.js
 // Handles product image uploads securely:
-//  - only image mime types are accepted (re-checked against the file's real
-//    signature in services/imageStorage.js before anything is stored)
+//  - only image mime types are accepted (what counts is the file's real signature,
+//    checked in services/imageStorage.js before anything is stored)
 //  - files are held in memory and then saved to Supabase Storage with random
 //    names (no user-controlled filenames) — never to the server's local disk,
 //    which hosting platforms wipe on every deploy/restart
@@ -9,7 +9,7 @@
 
 const multer = require('multer');
 
-const ALLOWED_MIME = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+const ALLOWED_MIME = ['image/jpeg', 'image/jpg', 'image/pjpeg', 'image/png', 'image/webp', 'image/gif'];
 
 function fileFilter(req, file, cb) {
   if (!ALLOWED_MIME.includes(file.mimetype)) {
