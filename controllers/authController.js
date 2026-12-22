@@ -6,9 +6,7 @@
 
 const { supabase, supabaseAdmin } = require('../config/supabase');
 const asyncHandler = require('../utils/asyncHandler');
-const { roleFor, ROLE_PERMISSIONS } = require('../middleware/auth');
-
-const isProd = () => process.env.NODE_ENV === 'production';
+const { roleFor, setSessionCookies, clearSessionCookies, renewSession, ROLE_PERMISSIONS } = require('../middleware/auth');
 
 function shapeUser(user) {
   return {
@@ -28,14 +26,7 @@ exports.login = asyncHandler(async (req, res) => {
     return res.status(401).json({ success: false, message: 'Invalid email or password.' });
   }
 
-  const { access_token, expires_in } = data.session;
-
-  res.cookie('sb_token', access_token, {
-    httpOnly: true,
-    secure: isProd(),
-    sameSite: 'strict',
-    maxAge: (expires_in || 3600) * 1000
-  });
+  setSessionCookies(res, data.session);
 
   res.json({
     success: true,
@@ -45,13 +36,16 @@ exports.login = asyncHandler(async (req, res) => {
 });
 
 exports.logout = asyncHandler(async (req, res) => {
-  const token = req.cookies?.sb_token;
+  // Once the hourly token has lapsed, a renewed one is needed to end the session itself
+  const refreshToken = req.cookies?.sb_refresh;
+  const renewed = !req.cookies?.sb_token && typeof refreshToken === 'string' && refreshToken ? await renewSession(refreshToken) : null;
+  const token = req.cookies?.sb_token || renewed?.access_token;
   if (token) {
     // Best-effort: revoke the session on Supabase's side too, not just
     // locally. Ignored on failure so logout never gets stuck for the user.
     try { await supabaseAdmin.auth.admin.signOut(token); } catch (e) { /* ignore */ }
   }
-  res.clearCookie('sb_token');
+  clearSessionCookies(res);
   res.json({ success: true, message: 'Logged out.' });
 });
 

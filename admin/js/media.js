@@ -2,6 +2,7 @@
 // The Media Library view, and the picker that opens from products, settings,
 // banners and categories. Both use the same browser, upload queue and API.
 
+// In MB; pictures are 20. Keep in step with TYPES in services/mediaService.js
 const MAX_SIZES = { 'image/svg+xml': 2, 'application/pdf': 20, 'video/mp4': 50, 'video/webm': 50 };
 const ACCEPT = 'image/jpeg,image/png,image/webp,image/gif,image/svg+xml,video/mp4,video/webm,application/pdf';
 
@@ -46,7 +47,7 @@ function createBrowser(root, { kind, onItemClick, selectable }) {
         <button type="button" class="media-card${selectable && selectable.has(item.id) ? ' selected' : ''}" data-id="${Number(item.id)}" title="${escapeHtml(item.filename)}">
           <span class="media-thumb">${mediaThumb(item)}</span>
           <span class="media-name">${escapeHtml(item.filename)}</span>
-        </button>`).join('') : `<div class="span-all">${emptyStateHTML(Object.values(state).some((v) => v && v !== 1) ? 'No files match these filters.' : 'No files yet. Upload your first one above.')}</div>`;
+        </button>`).join('') : `<div class="span-all">${emptyStateHTML(Object.entries(state).some(([k, v]) => v && k !== 'page' && !(k === 'kind' && kind)) ? 'No files match these filters.' : 'No files yet. Upload your first one above.')}</div>`;
       const pager = root.querySelector('[data-pager]');
       pager.innerHTML = data.totalPages > 1 ? `<div class="pager">
         <button type="button" class="btn btn-ghost btn-sm" data-go="${data.page - 1}" ${data.page <= 1 ? 'disabled' : ''}>Previous</button>
@@ -81,13 +82,34 @@ function createBrowser(root, { kind, onItemClick, selectable }) {
   return { refresh, refreshFolders, state };
 }
 
-/** Drag-and-drop or browse. Files are previewed first, then uploaded one at a time. */
-function createUploader(root, { onUploaded, accept = ACCEPT, getOptions = () => ({}) }) {
+/** The file's type. Some phones leave it empty or use an old name, so the extension is a fallback. */
+function fileType(file) {
+  const type = (file.type || '').toLowerCase();
+  if (type === 'image/jpg' || type === 'image/pjpeg') return 'image/jpeg';
+  if (type) return type;
+  const extension = (file.name.split('.').pop() || '').toLowerCase();
+  return { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml', heic: 'image/heic', heif: 'image/heif', avif: 'image/avif', mp4: 'video/mp4', webm: 'video/webm', pdf: 'application/pdf' }[extension] || '';
+}
+
+// Letting go of a file just outside the drop area would make the browser open it and leave the dashboard
+['dragover', 'drop'].forEach((type) => document.addEventListener(type, (e) => {
+  if (e.dataTransfer && [...e.dataTransfer.types].includes('Files')) e.preventDefault();
+}));
+
+/**
+ * Drag-and-drop or browse. Files are previewed first, then uploaded one at a time.
+ *   onItem(item, replaces)  after each file is stored
+ *   onUploaded(items)       after the last one
+ *   onChange()              whenever the queue changes
+ *   room()                  how many more files fit, when there is a limit
+ */
+function createUploader(root, { onUploaded = () => {}, onItem = () => {}, onChange = () => {}, accept = ACCEPT, hint, title = 'Drop files here, or tap to choose', room = () => Infinity, getOptions = () => ({}) }) {
+  const imagesOnly = accept.split(',').every((t) => t.startsWith('image/'));
   root.innerHTML = `
     <label class="dropzone" tabindex="0">
-      <input type="file" class="file-input" multiple accept="${accept}" />
-      <span class="dropzone-title">${icon('plus')} Drop files here, or click to choose</span>
-      <small>JPG, PNG, WEBP, GIF (10 MB) · SVG (2 MB) · MP4, WEBM (50 MB) · PDF (20 MB)</small>
+      <input type="file" class="file-input" multiple accept="${accept}" tabindex="-1" />
+      <span class="dropzone-title">${icon('plus')} ${escapeHtml(title)}</span>
+      <small>${escapeHtml(hint || (imagesOnly ? 'JPG, PNG, WEBP, GIF (20 MB) · SVG (2 MB)' : 'JPG, PNG, WEBP, GIF (20 MB) · SVG (2 MB) · MP4, WEBM (50 MB) · PDF (20 MB)'))}</small>
     </label>
     <div class="upload-queue" hidden></div>
     <div class="upload-actions" hidden><button type="button" class="btn btn-primary btn-sm" data-start>Upload</button><button type="button" class="btn btn-ghost btn-sm" data-clear>Clear</button></div>`;
@@ -95,72 +117,150 @@ function createUploader(root, { onUploaded, accept = ACCEPT, getOptions = () => 
   const input = root.querySelector('input[type=file]');
   const queueEl = root.querySelector('.upload-queue');
   const actions = root.querySelector('.upload-actions');
+  const startBtn = actions.querySelector('[data-start]');
   let queue = [];
+  let running = null; // the upload in progress, if any
+  let replacing = null; // the picture the next chosen file takes the place of
+
+  const waiting = () => queue.filter((q) => q.state === 'ready');
+  const forget = (q) => { if (q.preview) URL.revokeObjectURL(q.preview); };
 
   function draw() {
+    const ready = waiting();
+    const retry = ready.length > 0 && ready.every((q) => q.failed);
+    const pictures = ready.every((q) => fileType(q.file).startsWith('image/'));
     queueEl.hidden = !queue.length;
-    actions.hidden = !queue.some((q) => q.state === 'ready');
+    actions.hidden = !ready.length || !!running;
+    startBtn.textContent = retry ? 'Try again' : `Upload ${ready.length} ${pictures ? 'picture' : 'file'}${ready.length === 1 ? '' : 's'}`;
     queueEl.innerHTML = queue.map((q, i) => `
-      <div class="upload-row ${q.state}">
-        ${q.preview ? `<img src="${q.preview}" alt="" />` : `<span class="upload-file">${escapeHtml((q.file.type.split('/')[1] || 'file').toUpperCase().slice(0, 4))}</span>`}
-        <span class="upload-name">${escapeHtml(q.file.name)}<small>${formatBytes(q.file.size)}${q.message ? ` · ${escapeHtml(q.message)}` : ''}</small></span>
-        ${q.state === 'ready' ? `<button type="button" class="btn btn-ghost btn-sm" data-remove="${i}" aria-label="Remove ${escapeHtml(q.file.name)}">${icon('close')}</button>` : ''}
+      <div class="upload-row ${q.failed ? 'error' : q.state}">
+        ${q.preview ? `<img src="${q.preview}" alt="" />` : `<span class="upload-file">${escapeHtml((fileType(q.file).split('/')[1] || 'file').toUpperCase().slice(0, 4))}</span>`}
+        <span class="upload-name">${escapeHtml(q.file.name)}<small data-note>${escapeHtml(note(q))}</small>
+          ${q.state === 'uploading' ? `<span class="upload-track" role="progressbar" aria-label="Uploading ${escapeHtml(q.file.name)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${q.percent}"><span style="width:${q.percent}%"></span></span>` : ''}</span>
+        ${q.state === 'ready' || q.state === 'error' ? `<button type="button" class="btn btn-ghost btn-sm" data-remove="${i}" aria-label="Remove ${escapeHtml(q.file.name)}">${icon('close')}</button>` : ''}
       </div>`).join('');
+    onChange();
+  }
+
+  const note = (q) => [formatBytes(q.file.size), q.replaces && q.state !== 'done' ? 'Replaces the current picture' : '', q.message].filter(Boolean).join(' · ');
+
+  // Progress events arrive many times a second, so only the bar and its text are touched
+  function progress(q, fraction) {
+    q.percent = Math.round(fraction * 100);
+    q.message = q.percent < 100 ? `Uploading ${q.percent}%` : 'Processing…';
+    const row = queueEl.children[queue.indexOf(q)];
+    const track = row && row.querySelector('.upload-track');
+    if (!track) return;
+    track.setAttribute('aria-valuenow', q.percent);
+    track.firstElementChild.style.width = `${q.percent}%`;
+    track.classList.toggle('processing', q.percent === 100);
+    row.querySelector('[data-note]').textContent = note(q);
+  }
+
+  function problemWith(file, type) {
+    if (/^image\/(heic|heif|avif)$/.test(type)) return `${type.split('/')[1].toUpperCase()} pictures aren’t supported. Save it as JPG or PNG first`;
+    if (!accept.split(',').includes(type)) return 'This file type isn’t allowed';
+    if (!file.size) return 'This file is empty';
+    const limit = (MAX_SIZES[type] || 20) * 1048576;
+    return file.size > limit ? `Larger than the ${limit / 1048576} MB limit` : '';
   }
 
   function add(files) {
-    [...files].forEach((file) => {
-      const allowed = accept.split(',').includes(file.type);
-      const limit = (MAX_SIZES[file.type] || 10) * 1048576;
-      const problem = !allowed ? 'This file type isn’t allowed' : file.size > limit ? `Larger than the ${limit / 1048576} MB limit` : '';
+    const target = replacing;
+    replacing = null;
+    input.multiple = true;
+    queue.filter((q) => q.state === 'error').forEach(forget);
+    queue = queue.filter((q) => q.state !== 'error'); // refusals from last time have been read
+    [...files].slice(0, target ? 1 : undefined).forEach((file) => {
+      const type = fileType(file);
+      if (target) queue = queue.filter((q) => q.replaces !== target || q.state !== 'ready');
+      const adding = queue.filter((q) => !q.replaces && (q.state === 'ready' || q.state === 'uploading')).length;
+      const problem = problemWith(file, type) || (!target && adding >= room() ? 'There’s no room for more pictures on this product' : '');
       queue.push({
         file,
-        preview: file.type.startsWith('image/') && file.type !== 'image/svg+xml' ? URL.createObjectURL(file) : null,
+        replaces: target,
+        preview: !problem && type.startsWith('image/') ? URL.createObjectURL(file) : null,
         state: problem ? 'error' : 'ready',
-        message: problem
+        message: problem,
+        percent: 0
       });
     });
     draw();
   }
 
-  async function start() {
-    actions.hidden = true;
+  async function run() {
     const uploaded = [];
-    for (const q of queue.filter((item) => item.state === 'ready')) {
-      q.state = 'uploading';
-      q.message = 'Uploading…';
+    for (let q = waiting()[0]; q; q = waiting().find((item) => !item.tried)) {
+      Object.assign(q, { state: 'uploading', message: 'Uploading 0%', percent: 0, failed: false, tried: true });
       draw();
       const form = new FormData();
-      form.append('file', q.file);
+      // Text first: the server reads the parts in order
       Object.entries(getOptions()).forEach(([k, v]) => { if (v) form.append(k, v); });
+      form.append('file', q.file, q.file.name);
       try {
-        const { item } = await API.upload('/api/admin/media/upload', form);
+        const { item } = await API.upload('/api/admin/media/upload', form, 'POST', (fraction) => progress(q, fraction));
         q.state = 'done';
         q.message = 'Uploaded';
         uploaded.push(item);
+        onItem(item, q.replaces);
       } catch (err) {
-        q.state = 'error';
-        q.message = err.message;
+        q.message = err.status === 401 ? 'You’ve been signed out. Sign in again in another tab, then come back and try again' : err.message;
+        // A refused file stays refused. Anything else (connection, sign-in, server) can be tried again.
+        const refused = err.status === 400 || err.status === 413;
+        q.state = refused ? 'error' : 'ready';
+        q.failed = !refused;
       }
       draw();
     }
-    if (uploaded.length) onUploaded(uploaded);
-    queue.filter((q) => q.preview).forEach((q) => URL.revokeObjectURL(q.preview));
-    queue = queue.filter((q) => q.state === 'error');
-    setTimeout(draw, 1500);
+    return uploaded;
+  }
+
+  /** Uploads everything waiting. Resolves to { items, failed }. */
+  function start() {
+    if (running) return running;
+    queue.forEach((q) => { q.tried = false; });
+    running = run().then((items) => {
+      running = null;
+      const failed = queue.filter((q) => q.tried && (q.state === 'error' || q.failed)).length; // not files refused before sending
+      draw();
+      if (items.length) onUploaded(items);
+      if (failed) toast(`${failed} file${failed === 1 ? ' wasn’t' : 's weren’t'} uploaded. The reason is shown beside ${failed === 1 ? 'it' : 'each one'}.`, 'error');
+      setTimeout(() => {
+        queue.filter((q) => q.state === 'done').forEach(forget);
+        queue = queue.filter((q) => q.state !== 'done');
+        draw();
+      }, 1500);
+      return { items, failed };
+    });
+    draw();
+    return running;
   }
 
   input.addEventListener('change', () => { add(input.files); input.value = ''; });
+  input.addEventListener('cancel', () => { replacing = null; input.multiple = true; });
+  zone.addEventListener('click', (e) => { if (e.target !== input) { replacing = null; input.multiple = true; } });
   ['dragenter', 'dragover'].forEach((type) => zone.addEventListener(type, (e) => { e.preventDefault(); zone.classList.add('over'); }));
   ['dragleave', 'drop'].forEach((type) => zone.addEventListener(type, (e) => { e.preventDefault(); zone.classList.remove('over'); }));
-  zone.addEventListener('drop', (e) => add(e.dataTransfer.files));
+  zone.addEventListener('drop', (e) => { replacing = null; add(e.dataTransfer.files); });
   zone.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } });
   queueEl.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-remove]');
-    if (btn) { queue.splice(Number(btn.dataset.remove), 1); draw(); }
+    if (btn) { queue.splice(Number(btn.dataset.remove), 1).forEach(forget); draw(); }
   });
-  actions.querySelector('[data-start]').addEventListener('click', start);
-  actions.querySelector('[data-clear]').addEventListener('click', () => { queue = []; draw(); });
+  startBtn.addEventListener('click', start);
+  actions.querySelector('[data-clear]').addEventListener('click', () => { queue.forEach(forget); queue = []; draw(); });
+
+  return {
+    start,
+    /** Files chosen but not stored yet, including any on their way. */
+    pending: () => queue.filter((q) => q.state === 'ready' || q.state === 'uploading').length,
+    /** Opens the file chooser for one picture that takes the place of `url`. */
+    replace(url) {
+      replacing = url;
+      input.multiple = false;
+      input.click();
+    }
+  };
 }
 
 // ---------- The picker ----------
@@ -184,8 +284,13 @@ const MediaPicker = {
           <div class="modal-actions picker-actions"><button type="button" class="btn btn-primary" data-pick disabled>${multiple ? 'Add selected' : 'Use this file'}</button><span class="muted-cell" data-count></span></div>`
       });
       const pickBtn = modal.body.querySelector('[data-pick]');
+      let uploader = null;
+      let picking = false;
+      // Works with files that are chosen but not uploaded yet, so nothing is left behind by skipping "Upload"
       const update = () => {
-        pickBtn.disabled = !chosen.size;
+        const waiting = uploader ? uploader.pending() : 0;
+        pickBtn.disabled = picking || !(chosen.size || waiting);
+        pickBtn.textContent = waiting ? (multiple ? 'Upload and add' : 'Upload and use') : multiple ? 'Add selected' : 'Use this file';
         modal.body.querySelector('[data-count]').textContent = chosen.size ? `${chosen.size} selected` : '';
       };
       const toggle = (item, card) => {
@@ -206,16 +311,24 @@ const MediaPicker = {
         update();
       };
       const browser = createBrowser(modal.body.querySelector('[data-browser]'), { kind, selectable: selected, onItemClick: toggle });
-      createUploader(modal.body.querySelector('[data-uploader]'), {
+      uploader = createUploader(modal.body.querySelector('[data-uploader]'), {
+        onChange: () => update(),
         accept: kind === 'image' ? 'image/jpeg,image/png,image/webp,image/gif,image/svg+xml' : ACCEPT,
         onUploaded: (items) => {
-          items.forEach((item) => {
-            if (multiple || items.length === 1) toggle(item);
-          });
+          // Where only one file can be used, the last upload is the one selected
+          items.forEach((item) => { if (!selected.has(item.id)) toggle(item); });
           browser.refresh();
         }
       });
-      pickBtn.addEventListener('click', () => {
+      pickBtn.addEventListener('click', async () => {
+        if (uploader.pending()) {
+          picking = true;
+          update();
+          const { failed } = await uploader.start();
+          picking = false;
+          update();
+          if (failed || done) return; // stay open so the reason can be read
+        }
         finish([...chosen.values()]);
         modal.close();
       });

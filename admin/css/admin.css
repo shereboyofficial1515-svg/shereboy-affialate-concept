@@ -213,6 +213,13 @@ td.num { font-family: var(--font-body); }
 .upload-row.error { border-color: #E3A29B; }
 .upload-row.error small { color: #A52A20; }
 .upload-row.done small { color: #15703D; }
+.upload-row .btn .icon { width: 12px; height: 12px; }
+.upload-track { display: block; height: 6px; margin-top: 6px; border-radius: 6px; background: var(--gray-100); overflow: hidden; }
+.upload-track > span { display: block; height: 100%; border-radius: 6px; background: var(--teal-700); transition: width .2s; }
+.upload-track.processing > span { animation: upload-pulse 1s ease-in-out infinite alternate; }
+@keyframes upload-pulse { to { opacity: .45; } }
+.dropzone:focus-visible { border-color: var(--teal-700); outline: 2px solid var(--teal-700); outline-offset: 2px; }
+.modal-body > [data-uploader] { margin-bottom: 14px; }
 .upload-actions { display: flex; gap: 8px; margin-top: 10px; }
 .media-filters .input { flex: 1 1 150px; width: auto; }
 .date-filter { display: inline-flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--gray-500); }
@@ -281,6 +288,8 @@ td.num { font-family: var(--font-body); }
 .gallery-tools button:hover:not([disabled]) { background: var(--gray-100); }
 .gallery-tools button[disabled] { opacity: 0.3; cursor: default; }
 .gallery-tools .icon { width: 12px; height: 12px; }
+.gallery-replace { display: block; width: 100%; padding: 7px 4px; font-size: 0.78rem; font-weight: 600; color: var(--teal-700); border-top: 1px solid var(--gray-100); }
+.gallery-replace:hover { background: #E8F5F3; }
 .compare { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; margin-bottom: 10px; }
 .compare h4 { font-size: 0.86rem; margin-bottom: 6px; }
 .compare h4 small { color: var(--gray-500); font-weight: 400; }
@@ -361,6 +370,7 @@ label.btn, .dropzone { position: relative; }
   .ai-mini { min-height: 36px; padding: 6px 4px; }
   .re-tool { min-width: 42px; height: 42px; font-size: 0.86rem; }
   .gallery-tools button { height: 42px; }
+  .gallery-replace { min-height: 42px; }
   .picker-row { min-height: 52px; flex-wrap: wrap; }
   .link { display: inline-block; padding: 4px 0; }
 
